@@ -1,396 +1,505 @@
-﻿
-using System;
-using System.Management;
+﻿using System;
+using System.Collections.Generic;
 using System.Diagnostics;
-using System.Threading;
 using System.IO;
+using System.Linq;
+using System.Management;
 using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
-using System.Collections.Generic;
+using System.Threading;
+using ServerPulse;
 
-static bool IsMonitorableNetworkAdapter(NetworkInterface adapter)
+internal class Program
 {
-    if (adapter.OperationalStatus != OperationalStatus.Up)
-        return false;
-
-    if (adapter.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
-        adapter.NetworkInterfaceType == NetworkInterfaceType.Tunnel)
-        return false;
-
-    string description = adapter.Description;
-
-    if (description.Contains("WFP", StringComparison.OrdinalIgnoreCase) ||
-        description.Contains("QoS", StringComparison.OrdinalIgnoreCase) ||
-        description.Contains("LightWeight Filter", StringComparison.OrdinalIgnoreCase) ||
-        description.Contains("Virtual", StringComparison.OrdinalIgnoreCase))
-        return false;
-
-    return true;
-}
-
-// Collect hardware information for change detection
-static List<string> GetHardwareSnapshot()
-{
-    List<string> hardwareDetails = new();
-
-    // CPU information
-    using ManagementClass cpuClass = new("Win32_Processor");
-
-    foreach (ManagementObject cpu in cpuClass.GetInstances())
+    static bool IsMonitorableNetworkAdapter(NetworkInterface adapter)
     {
-        hardwareDetails.Add(
-            $"CPU: {cpu["Name"]} | Cores: {cpu["NumberOfCores"]} | Logical Processors: {cpu["NumberOfLogicalProcessors"]}");
+        if (adapter.OperationalStatus != OperationalStatus.Up)
+            return false;
 
-        cpu.Dispose();
-    }
+        if (adapter.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel)
+            return false;
 
-    // RAM information
-    using ManagementObjectSearcher memorySearcher =
-        new("SELECT TotalVisibleMemorySize FROM Win32_OperatingSystem");
+        string description = adapter.Description ?? string.Empty;
+        string name = adapter.Name ?? string.Empty;
 
-    using (ManagementObjectCollection memoryResults = memorySearcher.Get())
-    {
-        foreach (ManagementObject memory in memoryResults)
+        string[] excludedTerms =
         {
-            double totalRam = Convert.ToDouble(memory["TotalVisibleMemorySize"]) / 1024 / 1024;
+            "WFP", "QoS", "LightWeight Filter", "Virtual"
+        };
 
-            hardwareDetails.Add($"RAM: {totalRam:F2} GB");
-
-            memory.Dispose();
-        }
+        return !excludedTerms.Any(term =>
+            description.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+            name.Contains(term, StringComparison.OrdinalIgnoreCase));
     }
 
-    // Fixed disk information
-    foreach (DriveInfo drive in DriveInfo.GetDrives())
+    static List<string> GetHardwareSnapshot()
     {
-        if (drive.IsReady && drive.DriveType == DriveType.Fixed)
+        List<string> hardwareDetails = new();
+
+        using (ManagementClass cpuClass = new("Win32_Processor"))
+        using (ManagementObjectCollection cpuResults = cpuClass.GetInstances())
         {
-            hardwareDetails.Add(
-                $"Drive: {drive.Name} | Capacity: {drive.TotalSize} bytes");
-        }
-    }
-
-    // Network adapter information
-    foreach (NetworkInterface adapter in NetworkInterface.GetAllNetworkInterfaces())
-    {
-        if (adapter.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
-            adapter.NetworkInterfaceType == NetworkInterfaceType.Tunnel)
-            continue;
-
-        string description = adapter.Description;
-
-        if (description.Contains("WFP", StringComparison.OrdinalIgnoreCase) ||
-            description.Contains("QoS", StringComparison.OrdinalIgnoreCase) ||
-            description.Contains("LightWeight Filter", StringComparison.OrdinalIgnoreCase) ||
-            description.Contains("Virtual", StringComparison.OrdinalIgnoreCase))
-            continue;
-
-        hardwareDetails.Add(
-            $"Network Adapter: {adapter.Name} | {adapter.Description}");
-    }
-
-    hardwareDetails.Sort(StringComparer.OrdinalIgnoreCase);
-
-    return hardwareDetails;
-}
-
-Console.WriteLine("================================");
-Console.WriteLine("          SERVER PULSE");
-Console.WriteLine("================================");
-
-Console.WriteLine();
-Console.WriteLine("SYSTEM INFORMATION");
-Console.WriteLine("--------------------------------");
-
-Console.WriteLine($"Computer Name: {Environment.MachineName}");
-Console.WriteLine($"Operating System: {Environment.OSVersion}");
-Console.WriteLine($".NET Version: {Environment.Version}");
-Console.WriteLine($"Architecture: {RuntimeInformation.OSArchitecture}");
-Console.WriteLine($"Date and Time: {DateTime.Now}");
-
-Console.WriteLine();
-Console.WriteLine("CPU INFORMATION");
-Console.WriteLine("--------------------------------");
-
-using ManagementClass cpuClass = new("Win32_Processor");
-
-foreach (ManagementObject cpu in cpuClass.GetInstances())
-{
-    Console.WriteLine($"Processor: {cpu["Name"]}");
-    Console.WriteLine($"Cores: {cpu["NumberOfCores"]}");
-    Console.WriteLine($"Logical Processors: {cpu["NumberOfLogicalProcessors"]}");
-    Console.WriteLine($"Max Clock Speed: {cpu["MaxClockSpeed"]} MHz");
-
-    cpu.Dispose();
-}
-
-Console.WriteLine();
-Console.WriteLine("DISK INFORMATION");
-Console.WriteLine("--------------------------------");
-
-foreach (DriveInfo drive in DriveInfo.GetDrives())
-{
-    if (drive.IsReady && drive.DriveType == DriveType.Fixed)
-    {
-        double totalSpace = drive.TotalSize / 1024.0 / 1024 / 1024;
-        double freeSpace = drive.AvailableFreeSpace / 1024.0 / 1024 / 1024;
-        double usedSpace = totalSpace - freeSpace;
-        double usagePercentage = (usedSpace / totalSpace) * 100;
-
-        Console.WriteLine($"Drive: {drive.Name}");
-        Console.WriteLine($"Total: {totalSpace:F2} GB");
-        Console.WriteLine($"Used: {usedSpace:F2} GB");
-        Console.WriteLine($"Free: {freeSpace:F2} GB");
-        Console.WriteLine($"Usage: {usagePercentage:F2}%");
-    }
-}
-
-using ManagementObjectSearcher ramSearcher =
-    new("SELECT TotalVisibleMemorySize, FreePhysicalMemory FROM Win32_OperatingSystem");
-
-using PerformanceCounter cpuCounter =
-    new("Processor", "% Processor Time", "_Total");
-
-cpuCounter.NextValue();
-
-Dictionary<string, (long sent, long received)> previousNetworkStats = new();
-
-foreach (NetworkInterface adapter in NetworkInterface.GetAllNetworkInterfaces())
-{
-    if (IsMonitorableNetworkAdapter(adapter))
-    {
-        var stats = adapter.GetIPv4Statistics();
-
-        previousNetworkStats[adapter.Id] =
-            (stats.BytesSent, stats.BytesReceived);
-    }
-}
-
-// CPU and RAM history: last 60 readings
-Queue<(DateTime timestamp, float cpu, double ram)> monitoringHistory = new();
-
-// History summary refresh counter
-int historyRefreshCounter = 0;
-
-// Warning thresholds
-const float cpuWarningThreshold = 80.0f;
-const double ramWarningThreshold = 85.0;
-
-// Prevent repeated warnings while usage stays above threshold
-bool cpuWarningActive = false;
-bool ramWarningActive = false;
-
-// Initial hardware snapshot
-List<string> previousHardwareSnapshot = GetHardwareSnapshot();
-
-// Check hardware every 30 seconds
-int hardwareCheckCounter = 0;
-const int hardwareCheckInterval = 30;
-
-Console.WriteLine();
-Console.WriteLine("LIVE SYSTEM MONITORING");
-Console.WriteLine("--------------------------------");
-Console.WriteLine("CPU, RAM and network readings update every second.");
-Console.WriteLine("History stores the last 60 readings.");
-Console.WriteLine("History summary updates every 10 seconds.");
-Console.WriteLine("Hardware changes are checked every 30 seconds.");
-Console.WriteLine($"CPU warning threshold: {cpuWarningThreshold}%");
-Console.WriteLine($"RAM warning threshold: {ramWarningThreshold}%");
-Console.WriteLine("Press CTRL + C to stop.");
-Console.WriteLine();
-
-while (true)
-{
-    Thread.Sleep(1000);
-
-    float cpuUsage = cpuCounter.NextValue();
-
-    double totalRam = 0;
-    double usedRam = 0;
-    double freeRam = 0;
-
-    using (ManagementObjectCollection ramResults = ramSearcher.Get())
-    {
-        foreach (ManagementObject ram in ramResults)
-        {
-            totalRam = Convert.ToDouble(ram["TotalVisibleMemorySize"]) / 1024 / 1024;
-            freeRam = Convert.ToDouble(ram["FreePhysicalMemory"]) / 1024 / 1024;
-            usedRam = totalRam - freeRam;
-
-            ram.Dispose();
-        }
-    }
-
-    double ramUsagePercentage = totalRam > 0
-        ? (usedRam / totalRam) * 100
-        : 0;
-
-    Console.WriteLine($"CPU Usage: {cpuUsage:F2}%");
-    Console.WriteLine($"RAM Used: {usedRam:F2} GB / {totalRam:F2} GB");
-    Console.WriteLine($"RAM Free: {freeRam:F2} GB");
-
-    // CPU warning: trigger only when crossing threshold
-    if (cpuUsage >= cpuWarningThreshold && !cpuWarningActive)
-    {
-        Console.WriteLine();
-        Console.WriteLine("!!! WARNING: HIGH CPU USAGE !!!");
-        Console.WriteLine($"CPU usage has reached {cpuUsage:F2}%.");
-        cpuWarningActive = true;
-    }
-    else if (cpuUsage < cpuWarningThreshold)
-    {
-        cpuWarningActive = false;
-    }
-
-    // RAM warning: trigger only when crossing threshold
-    if (ramUsagePercentage >= ramWarningThreshold && !ramWarningActive)
-    {
-        Console.WriteLine();
-        Console.WriteLine("!!! WARNING: HIGH RAM USAGE !!!");
-        Console.WriteLine($"RAM usage has reached {ramUsagePercentage:F2}%.");
-        ramWarningActive = true;
-    }
-    else if (ramUsagePercentage < ramWarningThreshold)
-    {
-        ramWarningActive = false;
-    }
-
-    // Save the current reading
-    monitoringHistory.Enqueue((DateTime.Now, cpuUsage, usedRam));
-
-    // Keep only the latest 60 readings
-    while (monitoringHistory.Count > 60)
-    {
-        monitoringHistory.Dequeue();
-    }
-
-    historyRefreshCounter++;
-
-    // Display history summary every 10 seconds
-    if (historyRefreshCounter >= 10)
-    {
-        historyRefreshCounter = 0;
-
-        double totalCpu = 0;
-        double totalRamUsage = 0;
-
-        float highestCpu = float.MinValue;
-        float lowestCpu = float.MaxValue;
-
-        double highestRam = double.MinValue;
-        double lowestRam = double.MaxValue;
-
-        foreach (var reading in monitoringHistory)
-        {
-            totalCpu += reading.cpu;
-            totalRamUsage += reading.ram;
-
-            highestCpu = Math.Max(highestCpu, reading.cpu);
-            lowestCpu = Math.Min(lowestCpu, reading.cpu);
-
-            highestRam = Math.Max(highestRam, reading.ram);
-            lowestRam = Math.Min(lowestRam, reading.ram);
-        }
-
-        int readingCount = monitoringHistory.Count;
-
-        Console.WriteLine();
-        Console.WriteLine("MONITORING HISTORY");
-        Console.WriteLine("--------------------------------");
-        Console.WriteLine($"Stored Readings: {readingCount}/60");
-        Console.WriteLine($"CPU Average: {totalCpu / readingCount:F2}%");
-        Console.WriteLine($"CPU Highest: {highestCpu:F2}%");
-        Console.WriteLine($"CPU Lowest: {lowestCpu:F2}%");
-        Console.WriteLine($"RAM Average: {totalRamUsage / readingCount:F2} GB");
-        Console.WriteLine($"RAM Highest: {highestRam:F2} GB");
-        Console.WriteLine($"RAM Lowest: {lowestRam:F2} GB");
-    }
-
-    Console.WriteLine();
-    Console.WriteLine("NETWORK ACTIVITY");
-    Console.WriteLine("--------------------------------");
-
-    foreach (NetworkInterface adapter in NetworkInterface.GetAllNetworkInterfaces())
-    {
-        if (!IsMonitorableNetworkAdapter(adapter))
-            continue;
-
-        var stats = adapter.GetIPv4Statistics();
-
-        long sent = stats.BytesSent;
-        long received = stats.BytesReceived;
-
-        if (previousNetworkStats.TryGetValue(adapter.Id, out var previous))
-        {
-            long sentPerSecond = Math.Max(0, sent - previous.sent);
-            long receivedPerSecond = Math.Max(0, received - previous.received);
-
-            double uploadSpeed = sentPerSecond / 1024.0;
-            double downloadSpeed = receivedPerSecond / 1024.0;
-
-            Console.WriteLine($"Network Adapter: {adapter.Name}");
-            Console.WriteLine($"Upload: {uploadSpeed:F2} KB/s");
-            Console.WriteLine($"Download: {downloadSpeed:F2} KB/s");
-        }
-
-        previousNetworkStats[adapter.Id] = (sent, received);
-    }
-
-    Console.WriteLine("--------------------------------");
-
-    // Check for hardware changes every 30 seconds
-    hardwareCheckCounter++;
-
-    if (hardwareCheckCounter >= hardwareCheckInterval)
-    {
-        hardwareCheckCounter = 0;
-
-        List<string> currentHardwareSnapshot = GetHardwareSnapshot();
-
-        HashSet<string> previousHardwareSet =
-            new(previousHardwareSnapshot, StringComparer.OrdinalIgnoreCase);
-
-        HashSet<string> currentHardwareSet =
-            new(currentHardwareSnapshot, StringComparer.OrdinalIgnoreCase);
-
-        bool hardwareChanged = false;
-
-        foreach (string item in previousHardwareSet)
-        {
-            if (!currentHardwareSet.Contains(item))
+            foreach (ManagementObject cpu in cpuResults)
             {
-                if (!hardwareChanged)
+                using (cpu)
                 {
-                    Console.WriteLine();
-                    Console.WriteLine("!!! HARDWARE CHANGE DETECTED !!!");
-                    hardwareChanged = true;
+                    hardwareDetails.Add(
+                        $"CPU: {cpu["Name"]} | Cores: {cpu["NumberOfCores"]} | Logical Processors: {cpu["NumberOfLogicalProcessors"]}");
                 }
-
-                Console.WriteLine($"Removed: {item}");
             }
         }
 
-        foreach (string item in currentHardwareSet)
+        using (ManagementObjectSearcher memorySearcher =
+               new("SELECT TotalVisibleMemorySize FROM Win32_OperatingSystem"))
+        using (ManagementObjectCollection memoryResults = memorySearcher.Get())
         {
-            if (!previousHardwareSet.Contains(item))
+            foreach (ManagementObject memory in memoryResults)
             {
-                if (!hardwareChanged)
+                using (memory)
                 {
-                    Console.WriteLine();
-                    Console.WriteLine("!!! HARDWARE CHANGE DETECTED !!!");
-                    hardwareChanged = true;
+                    double totalRam = Convert.ToDouble(memory["TotalVisibleMemorySize"]) / 1024.0 / 1024.0;
+                    hardwareDetails.Add($"RAM: {totalRam:F2} GB");
                 }
-
-                Console.WriteLine($"Added: {item}");
             }
         }
 
-        if (hardwareChanged)
+        foreach (DriveInfo drive in DriveInfo.GetDrives())
         {
-            Console.WriteLine("Hardware inventory has been updated.");
+            try
+            {
+                if (drive.IsReady && drive.DriveType == DriveType.Fixed)
+                {
+                    hardwareDetails.Add(
+                        $"Drive: {drive.Name} | Capacity: {drive.TotalSize} bytes");
+                }
+            }
+            catch (IOException ex)
+            {
+                Logger.Warning($"Could not read drive {drive.Name}: {ex.Message}");
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                Logger.Warning($"Access denied while reading drive {drive.Name}: {ex.Message}");
+            }
+        }
+
+        foreach (NetworkInterface adapter in NetworkInterface.GetAllNetworkInterfaces())
+        {
+            if (adapter.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel)
+                continue;
+
+            string description = adapter.Description ?? string.Empty;
+            string name = adapter.Name ?? string.Empty;
+
+            string[] excludedTerms =
+            {
+                "WFP", "QoS", "LightWeight Filter", "Virtual"
+            };
+
+            if (excludedTerms.Any(term =>
+                    description.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                    name.Contains(term, StringComparison.OrdinalIgnoreCase)))
+                continue;
+
+            hardwareDetails.Add($"Network Adapter: {adapter.Name} | {adapter.Description}");
+        }
+
+        hardwareDetails.Sort(StringComparer.OrdinalIgnoreCase);
+        return hardwareDetails;
+    }
+
+    static (double totalRam, double freeRam, double usedRam) GetMemoryUsage(
+        ManagementObjectSearcher ramSearcher)
+    {
+        double totalRam = 0;
+        double freeRam = 0;
+
+        using (ManagementObjectCollection results = ramSearcher.Get())
+        {
+            foreach (ManagementObject ram in results)
+            {
+                using (ram)
+                {
+                    totalRam = Convert.ToDouble(ram["TotalVisibleMemorySize"]) / 1024.0 / 1024.0;
+                    freeRam = Convert.ToDouble(ram["FreePhysicalMemory"]) / 1024.0 / 1024.0;
+                }
+
+                break;
+            }
+        }
+
+        return (totalRam, freeRam, Math.Max(0, totalRam - freeRam));
+    }
+
+    private static void Main()
+    {
+        DateTime monitoringStarted = DateTime.Now;
+        Queue<(DateTime timestamp, float cpu, double ram)> monitoringHistory = new();
+        List<string> latestHardwareSnapshot = new();
+        bool running = true;
+
+        const float cpuWarningThreshold = 80.0f;
+        const double ramWarningThreshold = 85.0;
+        const int historyLimit = 60;
+        const int historySummaryInterval = 10;
+        const int hardwareCheckInterval = 30;
+
+        bool cpuWarningActive = false;
+        bool ramWarningActive = false;
+        int historyRefreshCounter = 0;
+        int hardwareCheckCounter = 0;
+
+        Dictionary<string, (long sent, long received)> previousNetworkStats = new();
+
+        Console.CancelKeyPress += (_, eventArgs) =>
+        {
+            eventArgs.Cancel = true;
+            running = false;
+        };
+
+        try
+        {
+            Logger.Info($"ServerPulse started on {Environment.MachineName}.");
+
+            Console.WriteLine("================================");
+            Console.WriteLine("          SERVER PULSE");
+            Console.WriteLine("================================");
+            Console.WriteLine();
+            Console.WriteLine("SYSTEM INFORMATION");
             Console.WriteLine("--------------------------------");
-        }
+            Console.WriteLine($"Computer Name: {Environment.MachineName}");
+            Console.WriteLine($"Operating System: {Environment.OSVersion}");
+            Console.WriteLine($".NET Version: {Environment.Version}");
+            Console.WriteLine($"Architecture: {RuntimeInformation.OSArchitecture}");
+            Console.WriteLine($"Date and Time: {DateTime.Now}");
+            Console.WriteLine();
 
-        previousHardwareSnapshot = currentHardwareSnapshot;
+            Console.WriteLine("CPU INFORMATION");
+            Console.WriteLine("--------------------------------");
+
+            using (ManagementClass cpuClass = new("Win32_Processor"))
+            using (ManagementObjectCollection cpuResults = cpuClass.GetInstances())
+            {
+                foreach (ManagementObject cpu in cpuResults)
+                {
+                    using (cpu)
+                    {
+                        Console.WriteLine($"Processor: {cpu["Name"]}");
+                        Console.WriteLine($"Cores: {cpu["NumberOfCores"]}");
+                        Console.WriteLine($"Logical Processors: {cpu["NumberOfLogicalProcessors"]}");
+                        Console.WriteLine($"Max Clock Speed: {cpu["MaxClockSpeed"]} MHz");
+                    }
+                }
+            }
+
+            Console.WriteLine();
+            Console.WriteLine("DISK INFORMATION");
+            Console.WriteLine("--------------------------------");
+
+            foreach (DriveInfo drive in DriveInfo.GetDrives())
+            {
+                try
+                {
+                    if (!drive.IsReady || drive.DriveType != DriveType.Fixed)
+                        continue;
+
+                    double totalSpace = drive.TotalSize / 1024.0 / 1024.0 / 1024.0;
+                    double freeSpace = drive.AvailableFreeSpace / 1024.0 / 1024.0 / 1024.0;
+                    double usedSpace = totalSpace - freeSpace;
+                    double usagePercentage = totalSpace > 0 ? usedSpace / totalSpace * 100 : 0;
+
+                    Console.WriteLine($"Drive: {drive.Name}");
+                    Console.WriteLine($"Total: {totalSpace:F2} GB");
+                    Console.WriteLine($"Used: {usedSpace:F2} GB");
+                    Console.WriteLine($"Free: {freeSpace:F2} GB");
+                    Console.WriteLine($"Usage: {usagePercentage:F2}%");
+                    Console.WriteLine();
+                }
+                catch (IOException ex)
+                {
+                    Logger.Warning($"Could not read drive {drive.Name}: {ex.Message}");
+                }
+                catch (UnauthorizedAccessException ex)
+                {
+                    Logger.Warning($"Access denied while reading drive {drive.Name}: {ex.Message}");
+                }
+            }
+
+            using ManagementObjectSearcher ramSearcher =
+                new("SELECT TotalVisibleMemorySize, FreePhysicalMemory FROM Win32_OperatingSystem");
+
+            using PerformanceCounter cpuCounter =
+                new("Processor", "% Processor Time", "_Total");
+
+            // The first CPU counter value is only an initialization sample.
+            cpuCounter.NextValue();
+
+            foreach (NetworkInterface adapter in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (!IsMonitorableNetworkAdapter(adapter))
+                    continue;
+
+                try
+                {
+                    IPv4InterfaceStatistics stats = adapter.GetIPv4Statistics();
+                    previousNetworkStats[adapter.Id] = (stats.BytesSent, stats.BytesReceived);
+                }
+                catch (NetworkInformationException ex)
+                {
+                    Logger.Warning($"Could not initialize network adapter {adapter.Name}: {ex.Message}");
+                }
+            }
+
+            latestHardwareSnapshot = GetHardwareSnapshot();
+
+            Console.WriteLine("LIVE SYSTEM MONITORING");
+            Console.WriteLine("--------------------------------");
+            Console.WriteLine("CPU, RAM and network readings update every second.");
+            Console.WriteLine($"History stores the latest {historyLimit} readings.");
+            Console.WriteLine($"History summary updates every {historySummaryInterval} seconds.");
+            Console.WriteLine($"Hardware changes are checked every {hardwareCheckInterval} seconds.");
+            Console.WriteLine($"CPU warning threshold: {cpuWarningThreshold}%");
+            Console.WriteLine($"RAM warning threshold: {ramWarningThreshold}%");
+            Console.WriteLine("Press CTRL + C to stop.");
+            Console.WriteLine();
+
+            while (running)
+            {
+                Thread.Sleep(1000);
+
+                if (!running)
+                    break;
+
+                try
+                {
+                    float cpuUsage = Math.Clamp(cpuCounter.NextValue(), 0, 100);
+
+                    (double totalRam, double freeRam, double usedRam) =
+                        GetMemoryUsage(ramSearcher);
+
+                    double ramUsagePercentage = totalRam > 0
+                        ? usedRam / totalRam * 100
+                        : 0;
+
+                    Console.WriteLine($"CPU Usage: {cpuUsage:F2}%");
+                    Console.WriteLine($"RAM Used: {usedRam:F2} GB / {totalRam:F2} GB");
+                    Console.WriteLine($"RAM Free: {freeRam:F2} GB");
+
+                    if (cpuUsage >= cpuWarningThreshold && !cpuWarningActive)
+                    {
+                        Console.WriteLine();
+                        Console.WriteLine("!!! WARNING: HIGH CPU USAGE !!!");
+                        Console.WriteLine($"CPU usage has reached {cpuUsage:F2}%.");
+                        Logger.Warning($"High CPU usage detected: {cpuUsage:F2}%");
+                        cpuWarningActive = true;
+                    }
+                    else if (cpuUsage < cpuWarningThreshold)
+                    {
+                        cpuWarningActive = false;
+                    }
+
+                    if (ramUsagePercentage >= ramWarningThreshold && !ramWarningActive)
+                    {
+                        Console.WriteLine();
+                        Console.WriteLine("!!! WARNING: HIGH RAM USAGE !!!");
+                        Console.WriteLine($"RAM usage has reached {ramUsagePercentage:F2}%.");
+                        Logger.Warning($"High RAM usage detected: {ramUsagePercentage:F2}%");
+                        ramWarningActive = true;
+                    }
+                    else if (ramUsagePercentage < ramWarningThreshold)
+                    {
+                        ramWarningActive = false;
+                    }
+
+                    monitoringHistory.Enqueue((DateTime.Now, cpuUsage, usedRam));
+
+                    while (monitoringHistory.Count > historyLimit)
+                        monitoringHistory.Dequeue();
+
+                    historyRefreshCounter++;
+
+                    if (historyRefreshCounter >= historySummaryInterval)
+                    {
+                        historyRefreshCounter = 0;
+
+                        if (monitoringHistory.Count > 0)
+                        {
+                            float[] cpuReadings = monitoringHistory.Select(reading => reading.cpu).ToArray();
+                            double[] ramReadings = monitoringHistory.Select(reading => reading.ram).ToArray();
+
+                            Console.WriteLine();
+                            Console.WriteLine("MONITORING HISTORY");
+                            Console.WriteLine("--------------------------------");
+                            Console.WriteLine($"Stored Readings: {monitoringHistory.Count}/{historyLimit}");
+                            Console.WriteLine($"CPU Average: {cpuReadings.Average():F2}%");
+                            Console.WriteLine($"CPU Highest: {cpuReadings.Max():F2}%");
+                            Console.WriteLine($"CPU Lowest: {cpuReadings.Min():F2}%");
+                            Console.WriteLine($"RAM Average: {ramReadings.Average():F2} GB");
+                            Console.WriteLine($"RAM Highest: {ramReadings.Max():F2} GB");
+                            Console.WriteLine($"RAM Lowest: {ramReadings.Min():F2} GB");
+                        }
+                    }
+
+                    Console.WriteLine();
+                    Console.WriteLine("NETWORK ACTIVITY");
+                    Console.WriteLine("--------------------------------");
+
+                    foreach (NetworkInterface adapter in NetworkInterface.GetAllNetworkInterfaces())
+                    {
+                        if (!IsMonitorableNetworkAdapter(adapter))
+                            continue;
+
+                        try
+                        {
+                            IPv4InterfaceStatistics stats = adapter.GetIPv4Statistics();
+                            long sent = stats.BytesSent;
+                            long received = stats.BytesReceived;
+
+                            if (previousNetworkStats.TryGetValue(adapter.Id, out var previous))
+                            {
+                                long sentPerSecond = Math.Max(0, sent - previous.sent);
+                                long receivedPerSecond = Math.Max(0, received - previous.received);
+
+                                Console.WriteLine($"Network Adapter: {adapter.Name}");
+                                Console.WriteLine($"Upload: {sentPerSecond / 1024.0:F2} KB/s");
+                                Console.WriteLine($"Download: {receivedPerSecond / 1024.0:F2} KB/s");
+                            }
+
+                            previousNetworkStats[adapter.Id] = (sent, received);
+                        }
+                        catch (NetworkInformationException ex)
+                        {
+                            Logger.Warning($"Network monitoring failed for {adapter.Name}: {ex.Message}");
+                        }
+                    }
+
+                    Console.WriteLine("--------------------------------");
+
+                    hardwareCheckCounter++;
+
+                    if (hardwareCheckCounter >= hardwareCheckInterval)
+                    {
+                        hardwareCheckCounter = 0;
+
+                        try
+                        {
+                            List<string> currentHardwareSnapshot = GetHardwareSnapshot();
+
+                            HashSet<string> previousSet =
+                                new(latestHardwareSnapshot, StringComparer.OrdinalIgnoreCase);
+
+                            HashSet<string> currentSet =
+                                new(currentHardwareSnapshot, StringComparer.OrdinalIgnoreCase);
+
+                            bool hardwareChanged = false;
+
+                            foreach (string item in previousSet.Except(currentSet))
+                            {
+                                if (!hardwareChanged)
+                                {
+                                    Console.WriteLine();
+                                    Console.WriteLine("!!! HARDWARE CHANGE DETECTED !!!");
+                                    hardwareChanged = true;
+                                }
+
+                                Console.WriteLine($"Removed: {item}");
+                                Logger.Warning($"Hardware removed: {item}");
+                            }
+
+                            foreach (string item in currentSet.Except(previousSet))
+                            {
+                                if (!hardwareChanged)
+                                {
+                                    Console.WriteLine();
+                                    Console.WriteLine("!!! HARDWARE CHANGE DETECTED !!!");
+                                    hardwareChanged = true;
+                                }
+
+                                Console.WriteLine($"Added: {item}");
+                                Logger.Info($"Hardware added: {item}");
+                            }
+
+                            if (hardwareChanged)
+                            {
+                                Console.WriteLine("Hardware inventory has been updated.");
+                                Console.WriteLine("--------------------------------");
+                                Logger.Info("Hardware inventory has been updated.");
+                            }
+
+                            latestHardwareSnapshot = currentHardwareSnapshot;
+                        }
+                        catch (ManagementException ex)
+                        {
+                            Logger.Error($"Hardware change check failed: {ex.Message}");
+                            Console.WriteLine($"Hardware check failed: {ex.Message}");
+                        }
+                        catch (UnauthorizedAccessException ex)
+                        {
+                            Logger.Error($"Access denied during hardware check: {ex.Message}");
+                            Console.WriteLine($"Hardware check access error: {ex.Message}");
+                        }
+                    }
+                }
+                catch (ManagementException ex)
+                {
+                    Logger.Error($"WMI monitoring error: {ex}");
+                    Console.WriteLine($"Monitoring error: {ex.Message}");
+                }
+                catch (InvalidOperationException ex)
+                {
+                    Logger.Error($"Monitoring component error: {ex}");
+                    Console.WriteLine($"Monitoring component error: {ex.Message}");
+                }
+                catch (Exception ex)
+                {
+                    Logger.Error($"Unexpected monitoring error: {ex}");
+                    Console.WriteLine($"Unexpected monitoring error: {ex.Message}");
+                }
+            }
+        }
+        catch (ManagementException ex)
+        {
+            Logger.Error($"ServerPulse could not read Windows system information: {ex}");
+            Console.WriteLine($"Windows system information error: {ex.Message}");
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            Logger.Error($"ServerPulse was denied access: {ex}");
+            Console.WriteLine($"Access error: {ex.Message}");
+        }
+        catch (Exception ex)
+        {
+            Logger.Error($"ServerPulse startup error: {ex}");
+            Console.WriteLine($"Startup error: {ex.Message}");
+        }
+        finally
+        {
+            DateTime monitoringEnded = DateTime.Now;
+            TimeSpan monitoringDuration = monitoringEnded - monitoringStarted;
+
+            Logger.Info("ServerPulse stopped.");
+
+            try
+            {
+                ReportGenerator reportGenerator = new();
+                string reportPath = reportGenerator.GenerateReport(
+                    monitoringHistory,
+                    monitoringStarted,
+                    monitoringEnded,
+                    latestHardwareSnapshot);
+
+                Logger.Info($"Monitoring report generated: {reportPath}");
+                Console.WriteLine();
+                Console.WriteLine($"Monitoring report generated: {reportPath}");
+            }
+            catch (Exception ex)
+            {
+                Logger.Error($"Report generation failed: {ex}");
+                Console.WriteLine($"Report generation failed: {ex.Message}");
+            }
+
+            Console.WriteLine($"Monitoring duration: {monitoringDuration:hh\\:mm\\:ss}");
+            Console.WriteLine("ServerPulse has stopped.");
+        }
     }
 }
